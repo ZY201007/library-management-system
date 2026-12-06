@@ -10,7 +10,7 @@ import java.sql.SQLException;
 
 /**
  * 索引基准测试：插入 1 万条图书数据，对比命中 idx_book_title 与
- * IGNORE INDEX 全表扫描的查询耗时，复现简历中「~300ms → ~40ms」的指标。
+ * IGNORE INDEX 全表扫描的查询耗时，并区分分页、全量、高选择性三种查询。
  *
  * <p>运行前请确保已导入 schema.sql 且 db.properties 指向该库。</p>
  *
@@ -37,13 +37,26 @@ public final class IndexBenchmark {
 
             String indexedSql = "SELECT id,title FROM book WHERE title LIKE ? LIMIT 20";
             String scanSql = "SELECT id,title FROM book IGNORE INDEX(idx_book_title) WHERE title LIKE ? LIMIT 20";
+            String indexedAllSql = "SELECT id,title FROM book WHERE title LIKE ?";
+            String scanAllSql = "SELECT id,title FROM book IGNORE INDEX(idx_book_title) WHERE title LIKE ?";
 
-            long indexed = measure(conn, indexedSql);
-            long fullScan = measure(conn, scanSql);
+            String selectiveSql = "SELECT id,title FROM book WHERE title LIKE ?";
+            String selectiveScanSql = "SELECT id,title FROM book IGNORE INDEX(idx_book_title) WHERE title LIKE ?";
 
-            System.out.println("命中 idx_book_title 索引，平均耗时: " + indexed + " ms");
-            System.out.println("IGNORE INDEX 全表扫描，平均耗时: " + fullScan + " ms");
-            System.out.println("说明：本机数据量/硬件不同，绝对值会有差异；重点是索引命中带来数量级的下降。");
+            double indexed = measure(conn, indexedSql, PREFIX + "%");
+            double fullScan = measure(conn, scanSql, PREFIX + "%");
+            double indexedAll = measure(conn, indexedAllSql, PREFIX + "%");
+            double scanAll = measure(conn, scanAllSql, PREFIX + "%");
+            double selective = measure(conn, selectiveSql, PREFIX + "-9999%");
+            double selectiveScan = measure(conn, selectiveScanSql, PREFIX + "-9999%");
+
+            System.out.printf("分页查询 LIMIT 20：命中索引 %.2f ms，IGNORE INDEX 全表扫描 %.2f ms%n", indexed, fullScan);
+            System.out.printf("全量返回 %d 行：命中索引 %.2f ms，IGNORE INDEX 全表扫描 %.2f ms%n",
+                    ROWS, indexedAll, scanAll);
+            System.out.printf("高选择性查询（命中 1 行）：命中索引 %.2f ms，IGNORE INDEX 全表扫描 %.2f ms%n",
+                    selective, selectiveScan);
+            System.out.println("说明：LIMIT 20 或匹配绝大多数行时，全表扫描可提前结束或顺序读取，索引优势不明显；"
+                    + "只有高选择性查询才能体现 B+Tree 索引跳过无关数据的作用。");
         } catch (SQLException e) {
             System.err.println("基准测试失败，请检查 MySQL 是否启动以及 db.properties 配置: " + e.getMessage());
             e.printStackTrace();
@@ -87,26 +100,26 @@ public final class IndexBenchmark {
 
     private static void warmUp(Connection conn) throws SQLException {
         for (int i = 0; i < 3; i++) {
-            executeCount(conn, "SELECT id,title FROM book WHERE title LIKE ? LIMIT 20");
+            executeCount(conn, "SELECT id,title FROM book WHERE title LIKE ? LIMIT 20", PREFIX + "%");
         }
     }
 
-    private static long measure(Connection conn, String sql) throws SQLException {
-        long total = 0;
+    private static double measure(Connection conn, String sql, String param) throws SQLException {
+        long totalNanos = 0;
         for (int i = 0; i < RUNS; i++) {
             long start = System.nanoTime();
-            int count = executeCount(conn, sql);
-            total += (System.nanoTime() - start) / 1_000_000;
+            int count = executeCount(conn, sql, param);
+            totalNanos += System.nanoTime() - start;
             if (count == 0) {
                 System.out.println("警告：查询未命中任何行，请确认基准数据已插入。");
             }
         }
-        return total / RUNS;
+        return totalNanos / 1_000_000.0 / RUNS;
     }
 
-    private static int executeCount(Connection conn, String sql) throws SQLException {
+    private static int executeCount(Connection conn, String sql, String param) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, PREFIX + "%");
+            ps.setString(1, param);
             try (ResultSet rs = ps.executeQuery()) {
                 int count = 0;
                 while (rs.next()) {

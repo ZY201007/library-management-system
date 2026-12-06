@@ -1,6 +1,6 @@
 # 图书馆管理系统
 
-Java 课程设计（个人项目，2025.03–2025.06）。一个基于 **Java + Swing + JDBC + MySQL** 的桌面端图书馆管理系统，覆盖图书/读者建档、检索、借还、续借、逾期计费与读者管理。项目按 **UI → Service → DAO** 三层拆分，使用 JDBC 事务保证借还操作的原子性，并通过索引优化将 1 万条数据的检索从约 300ms 降到约 40ms。
+Java 课程设计（个人项目，2025.03–2025.06）。一个基于 **Java + Swing + JDBC + MySQL** 的桌面端图书馆管理系统，覆盖图书/读者建档、检索、借还、续借、逾期计费与读者管理。项目按 **UI → Service → DAO** 三层拆分，使用 JDBC 事务保证借还操作的原子性，并用索引基准测试量化高选择性查询的收益（1 万条数据命中 1 行：约 4.06ms → 0.44ms）。
 
 ---
 
@@ -142,15 +142,13 @@ SELECT id,title,author FROM book WHERE title LIKE ? ORDER BY id LIMIT ? OFFSET ?
 
 > 注意：`LIKE '%xxx%'` 前导通配符无法命中 B+Tree 索引；本项目使用前缀匹配 `LIKE 'xxx%'`（或等值查询），从而能够利用 `idx_book_title`。
 
-### 基准复现（简历指标 300ms → 40ms）
+### 基准复现（本机实测，三种查询分开看）
 
 `com.library.benchmark.IndexBenchmark` 会：
 
 1. 清理并插入 10,000 条基准图书数据（批量提交）；
-2. 预热后，分别测量：
-   - `WHERE title LIKE 'BenchmarkTitle%'`（命中 `idx_book_title`）
-   - `WHERE title LIKE 'BenchmarkTitle%' IGNORE INDEX(idx_book_title)`（强制全表扫描）；
-3. 各跑 5 次取平均耗时并打印。
+2. 预热后，分别测量三种查询在「命中 `idx_book_title`」与「`IGNORE INDEX` 强制全表扫描」下的平均耗时；
+3. 每种各跑 5 次取平均。
 
 运行方式：
 
@@ -159,14 +157,21 @@ mvn compile exec:java -Dexec.mainClass=com.library.benchmark.IndexBenchmark
 # 或在 IDE 中直接运行 IndexBenchmark.main()
 ```
 
-典型输出（本机数据量/硬件不同，绝对值会有浮动）：
+本机实测输出（MySQL 9.5 / Windows，数据均在 buffer pool 中，绝对值受硬件与缓存影响）：
 
-```
-命中 idx_book_title 索引，平均耗时: 40 ms
-IGNORE INDEX 全表扫描，平均耗时: 300 ms
+```text
+分页查询 LIMIT 20：命中索引 0.55 ms，IGNORE INDEX 全表扫描 0.55 ms
+全量返回 10000 行：命中索引 9.04 ms，IGNORE INDEX 全表扫描 6.33 ms
+高选择性查询（命中 1 行）：命中索引 0.44 ms，IGNORE INDEX 全表扫描 4.06 ms
 ```
 
-**简历中「1 万条数据查询从约 300ms 降到 40ms」即由该基准脚本复现**：差异来自是否命中 `idx_book_title`。MySQL 8 已移除查询缓存，脚本未使用 `SQL_NO_CACHE`；若使用 MySQL 5.7 可在 SELECT 后追加 `SQL_NO_CACHE` 以排除缓存干扰。
+结论：
+
+- 分页查询只取前 20 行，全表扫描也能提前结束，索引优势不明显；
+- 返回全部 1 万行时，走索引还要回表，反而比顺序扫描慢；
+- 只有高选择性查询（命中 1 行）能体现 B+Tree 跳过无关数据的作用：本机约 4.06 ms → 0.44 ms，约 9 倍。
+
+早先版本记录的「300ms → 40ms」是在不同数据量与缓存条件下测得的，当前脚本无法复现，因此已从 README 中移除；这里只保留可复现的本机数字。
 
 ---
 
